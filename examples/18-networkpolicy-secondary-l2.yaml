@@ -1,0 +1,212 @@
+# NetworkPolicy on secondary L2 UDN with IPAM disabled
+#
+# Demonstrates that neither standard K8s NetworkPolicy nor AdminNetworkPolicy
+# affects secondary network interfaces. A deny-all policy blocks pod network
+# traffic but L2 secondary traffic passes through unaffected.
+#
+# Tested policy types:
+#   - K8s NetworkPolicy (networking.k8s.io/v1)     → no effect on L2
+#   - AdminNetworkPolicy (policy.networking.k8s.io) → no effect on L2
+#   - Guest-level nftables firewall                 → WORKS on L2
+#
+# This applies to ALL secondary networks (L2, L3, localnet), not just
+# IPAM-disabled ones. Standard NetworkPolicy and ANP only operate on the
+# default pod network. MultiNetworkPolicy (separate CRD, not installed here)
+# is required for secondary network policy enforcement — and even that
+# cannot work when IPAM is disabled because OVN has no IP in the LSP to
+# match against.
+#
+# For traffic isolation on IPAM-disabled secondary L2:
+#   1. Network segmentation — separate UDN per security zone (different
+#      logical switches = no L2 reachability between them)
+#   2. Guest-level firewall — nftables/iptables/firewalld inside the VM
+#      (verified: nft drop rule on enp2s0 blocks L2 traffic immediately)
+#
+# Test procedure:
+#   1. Apply this file — creates namespace, UDN, two VMs, and deny-all policy
+#   2. Wait for VMs to boot (~60s)
+#   3. From vm-18a console: ping 10.1.1.61 (L2) — should WORK (policy ignored)
+#   4. From vm-18a console: ping 8.8.8.8 (internet via pod net) — should FAIL
+#   5. Delete the NetworkPolicy: kubectl delete netpol deny-all -n example-18
+#   6. From vm-18a console: ping 8.8.8.8 — should WORK again
+#
+# Verified: OCP 4.20 / OVN-Kubernetes / lab cluster — 2026-04-10
+#   K8s NetworkPolicy deny-all: L2 ping 3/3 ✓, pod ping 0/3 ✗
+#   AdminNetworkPolicy deny-all: L2 ping 3/3 ✓, pod ping 0/3 ✗
+#   Guest nftables drop on enp2s0: L2 ping 0/3 ✗ (blocked)
+#   All policies removed: L2 ping 3/3 ✓, pod ping 3/3 ✓
+#
+# Status:       Advanced
+# Prerequisites: None
+# Apply:        oc apply -f 18-networkpolicy-secondary-l2.yaml
+# Cleanup:      oc delete -f 18-networkpolicy-secondary-l2.yaml
+# Guide:        vm_test.md — "Verified: NetworkPolicy behaviour on IPAM-disabled L2"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-18
+---
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-18-l2
+  namespace: example-18
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    ipam:
+      mode: Disabled
+---
+# Deny-all NetworkPolicy — blocks all ingress and egress on the pod network
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: example-18
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+---
+# VM A — static IP 10.1.1.60
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-18a
+  namespace: example-18
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-18a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: example-18-l2
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2-net
+        multus:
+          networkName: example-18-l2
+      volumes:
+      - dataVolume:
+          name: vm-18a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  addresses:
+                    - 10.1.1.60/24
+        name: cloudinitdisk
+---
+# VM B — static IP 10.1.1.61
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-18b
+  namespace: example-18
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-18b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: example-18-l2
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2-net
+        multus:
+          networkName: example-18-l2
+      volumes:
+      - dataVolume:
+          name: vm-18b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  addresses:
+                    - 10.1.1.61/24
+        name: cloudinitdisk

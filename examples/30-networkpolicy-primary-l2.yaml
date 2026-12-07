@@ -1,0 +1,217 @@
+# NetworkPolicy on Primary L2 UDN
+#
+# Demonstrates that standard K8s NetworkPolicy WORKS on primary UDN
+# interfaces. This is the positive counterpart to example 18, which
+# shows that NetworkPolicy does NOT work on secondary networks.
+#
+# On primary UDNs, OVN-K manages the VM's main interface — the same
+# interface that Kubernetes sees as the pod network. This means standard
+# NetworkPolicy can filter traffic by port, protocol, and pod selector.
+#
+# The policy below allows only TCP 8080 ingress/egress. After applying:
+#   - curl to port 8080 between VMs: WORKS
+#   - iperf3 on port 9090 between VMs: BLOCKED
+#   - ping (ICMP) between VMs: BLOCKED
+#
+# Removing the policy restores full connectivity.
+#
+# This is important because:
+#   - Secondary networks require MultiNetworkPolicy (separate CRD) or
+#     guest-level firewalls for traffic isolation (see example 18)
+#   - Primary UDNs get standard NetworkPolicy for free — no extra CRDs
+#   - This makes primary UDNs more suitable for production workloads
+#     where NetworkPolicy-based segmentation is required
+#
+# PREREQUISITES:
+#   - Namespace must have the k8s.ovn.org/primary-user-defined-network label
+#     (set at creation time — cannot be added later)
+#   - A primary L2 CUDN must target this namespace
+#
+# Test procedure:
+#   1. Apply this file — creates namespace, CUDN, two VMs (no policy yet)
+#   2. Wait for VMs to boot (~60s)
+#   3. Get VM IPs: oc get vmi -n example-30
+#   4. From vm-30a: ping <vm-30b IP> — should WORK (no policy)
+#   5. From vm-30a: curl -v http://<vm-30b IP>:8080 — should WORK
+#   6. Apply the NetworkPolicy at the bottom of this file:
+#      oc apply -f - <<< $(sed -n '/^# --- POLICY/,$ p' 30-networkpolicy-primary-l2.yaml | grep -v '^#')
+#      Or apply it separately — see the allow-8080-tcp policy below.
+#   7. From vm-30a: curl -v http://<vm-30b IP>:8080 — should WORK
+#   8. From vm-30a: ping <vm-30b IP> — should FAIL (ICMP blocked)
+#   9. From vm-30a: iperf3 -c <vm-30b IP> -p 9090 — should FAIL (port blocked)
+#  10. Delete the policy: oc delete netpol allow-8080-tcp -n example-30
+#  11. From vm-30a: ping <vm-30b IP> — should WORK again
+#
+# Status:       Advanced
+# Prerequisites: None (self-contained)
+# Apply:        oc apply -f 30-networkpolicy-primary-l2.yaml
+# Cleanup:      oc delete -f 30-networkpolicy-primary-l2.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/
+# See also:     example 18 (NetworkPolicy on secondary — does NOT work)
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-30
+  labels:
+    k8s.ovn.org/primary-user-defined-network: ""
+---
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-30-primary
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-30
+  network:
+    topology: Layer2
+    layer2:
+      role: Primary
+      subnets:
+        - 10.30.0.0/24
+      ipam:
+        lifecycle: Persistent
+---
+# VM A
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-30a
+  namespace: example-30
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-30a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            bridge: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-30a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            packages:
+            - iperf3
+            - python3
+            runcmd:
+            - ["python3", "-m", "http.server", "8080", "--bind", "0.0.0.0", "&"]
+        name: cloudinitdisk
+---
+# VM B
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-30b
+  namespace: example-30
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-30b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            bridge: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-30b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            packages:
+            - iperf3
+            - python3
+            runcmd:
+            - ["python3", "-m", "http.server", "8080", "--bind", "0.0.0.0", "&"]
+        name: cloudinitdisk
+---
+# --- POLICY ---
+# NetworkPolicy: allow TCP 8080 only
+# Apply separately after VMs are running to demonstrate the before/after effect.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-8080-tcp
+  namespace: example-30
+spec:
+  podSelector: {}
+  ingress:
+  - ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - ports:
+    - protocol: TCP
+      port: 8080
+  policyTypes:
+  - Ingress
+  - Egress

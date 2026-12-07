@@ -1,0 +1,34 @@
+# Secondary Localnet network via UserDefinedNetwork
+#
+# NOTE: Localnet topology is NOT supported with namespace-scoped UDN.
+# UDN only supports Layer2 and Layer3. You must use a
+# ClusterUserDefinedNetwork (CUDN) for Localnet.
+#
+# See example 05 for a working Localnet example using CUDN.
+#
+# This file is kept for reference to document the limitation.
+# Applying the UDN below will fail with:
+#   spec.topology: Unsupported value: "Localnet": supported values: "Layer2", "Layer3"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-06
+---
+# THIS WILL FAIL - Localnet requires CUDN, not UDN
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-06-localnet
+  namespace: example-06
+spec:
+  topology: Localnet
+  localnet:
+    role: Secondary
+    physicalNetworkName: example-06-physnet
+    subnets:
+      - 192.168.101.0/24
+    excludeSubnets:
+      - 192.168.101.1/32
+    ipam:
+      lifecycle: Persistent

@@ -1,0 +1,300 @@
+# Example 23 — MultiNetworkPolicy on Secondary L2
+#
+# Demonstrates MultiNetworkPolicy behaviour on secondary networks with
+# IPAM enabled vs IPAM disabled.
+#
+# PREREQUISITE: MultiNetworkPolicy must be enabled:
+#   oc patch network.operator.openshift.io cluster --type merge \
+#     -p '{"spec":{"useMultiNetworkPolicy":true}}'
+#   Wait for CRD: oc get crd multi-networkpolicies.k8s.cni.cncf.io
+#
+# Setup: Two L2 networks, two VMs connected to both:
+#   - l2-ipam:     IPAM enabled (10.23.1.0/24)
+#   - l2-no-ipam:  IPAM disabled, static IPs (10.23.2.0/24)
+#
+# Policy: "deny all ingress except from vm-23a" on both networks.
+# This is a selective allow — it requires OVN to resolve the pod
+# selector to an IP so it can build the correct ACL.
+#
+# Results:
+#
+#   | Direction              | IPAM enabled  | IPAM disabled |
+#   |------------------------|---------------|---------------|
+#   | vm-23a → vm-23b        | ALLOWED (3/3) | ALLOWED (3/3) |
+#   | vm-23b → vm-23a        | BLOCKED (0/3) | ALLOWED (3/3) |
+#
+#   - IPAM enabled: policy works correctly — only vm-23a can send.
+#   - IPAM disabled: policy silently fails — OVN has no IP in the
+#     LSP, so the pod selector cannot be resolved to an IP-based ACL.
+#     The selective allow degrades to "allow all".
+#
+# Note: a blanket deny-all (empty ingress []) DOES work on both IPAM
+# modes because it doesn't need IP matching — it sets a default-deny
+# ACL on the port. The failure is specific to selective rules that
+# reference pods by selector.
+#
+# For traffic isolation on IPAM-disabled networks, use:
+#   1. Network segmentation — separate UDN per security zone
+#   2. Guest-level firewall — nftables/iptables inside the VM
+#   See example 18 for guest firewall demonstration.
+#
+# Test procedure:
+#   1. Apply this file
+#   2. Wait for VMs to boot (~60s)
+#   3. From vm-23a: ping 10.23.1.2 (IPAM)     → expect ALLOWED
+#   4. From vm-23a: ping 10.23.2.61 (no IPAM)  → expect ALLOWED
+#   5. From vm-23b: ping 10.23.1.1 (IPAM)      → expect BLOCKED
+#   6. From vm-23b: ping 10.23.2.60 (no IPAM)  → expect ALLOWED (policy failed)
+#
+# Verified: OCP 4.20 / OVN-Kubernetes / lab cluster
+#
+# Status:       Advanced
+# Prerequisites: MultiNetworkPolicy enabled on cluster (oc patch network.operator)
+# Apply:        oc apply -f 23-multinetworkpolicy.yaml
+# Cleanup:      oc delete -f 23-multinetworkpolicy.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Network Policy on Secondary Networks"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-23
+---
+# L2 with IPAM enabled — MultiNetworkPolicy works here
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-23-l2-ipam
+  namespace: example-23
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    subnets:
+      - 10.23.1.0/24
+    ipam:
+      lifecycle: Persistent
+---
+# L2 with IPAM disabled — selective MultiNetworkPolicy fails here
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-23-l2-no-ipam
+  namespace: example-23
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    ipam:
+      mode: Disabled
+---
+# Policy on IPAM-enabled network: allow ingress only from vm-23a.
+# OVN resolves the pod selector to vm-23a's IP → ACL works.
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  name: allow-from-vm23a-ipam
+  namespace: example-23
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: example-23/example-23-l2-ipam
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          vm.kubevirt.io/name: vm-23a
+---
+# Same policy on IPAM-disabled network: allow ingress only from vm-23a.
+# OVN has no IP for vm-23a's LSP → cannot build IP-based ACL →
+# selective allow silently degrades to allow-all.
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  name: allow-from-vm23a-no-ipam
+  namespace: example-23
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: example-23/example-23-l2-no-ipam
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          vm.kubevirt.io/name: vm-23a
+---
+# VM A — connected to both networks
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-23a
+  namespace: example-23
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-23a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: '[
+          { "name": "example-23-l2-ipam", "namespace": "example-23", "interface": "net1" },
+          { "name": "example-23-l2-no-ipam", "namespace": "example-23", "interface": "net2" }
+        ]'
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: ipam-net
+            bridge: {}
+          - name: static-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: ipam-net
+        multus:
+          networkName: example-23/example-23-l2-ipam
+      - name: static-net
+        multus:
+          networkName: example-23/example-23-l2-no-ipam
+      volumes:
+      - dataVolume:
+          name: vm-23a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+          # enp1s0: default pod net (masquerade, DHCP)
+          # enp2s0: IPAM-enabled L2 (OVN DHCP assigns IP)
+          # enp3s0: IPAM-disabled L2 (static IP)
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  dhcp4: true
+                enp3s0:
+                  addresses:
+                    - 10.23.2.60/24
+        name: cloudinitdisk
+---
+# VM B — connected to both networks
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-23b
+  namespace: example-23
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-23b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: '[
+          { "name": "example-23-l2-ipam", "namespace": "example-23", "interface": "net1" },
+          { "name": "example-23-l2-no-ipam", "namespace": "example-23", "interface": "net2" }
+        ]'
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: ipam-net
+            bridge: {}
+          - name: static-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: ipam-net
+        multus:
+          networkName: example-23/example-23-l2-ipam
+      - name: static-net
+        multus:
+          networkName: example-23/example-23-l2-no-ipam
+      volumes:
+      - dataVolume:
+          name: vm-23b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  dhcp4: true
+                enp3s0:
+                  addresses:
+                    - 10.23.2.61/24
+        name: cloudinitdisk

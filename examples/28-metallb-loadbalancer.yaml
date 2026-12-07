@@ -1,0 +1,191 @@
+# Example 28 — MetalLB LoadBalancer Service
+#
+# A VM exposed via a MetalLB-managed LoadBalancer Service. Shows L2 mode
+# (ARP/NDP) with BGP mode as a commented alternative.
+#
+# Topology:
+#
+#   External client
+#     |
+#   MetalLB VIP (10.68.101.200, port 80)
+#     |  ← MetalLB L2: node claims VIP via ARP
+#     |  ← MetalLB BGP: FRR advertises VIP route
+#   K8s Service (type: LoadBalancer)
+#     |
+#   Pod IP (masquerade) → VM vm-28 (HTTP on 8080)
+#     |
+#   L2 secondary (VM-to-VM overlay, not used by LB)
+#
+# WHY MetalLB NEEDS A POD NETWORK NIC:
+#   MetalLB LoadBalancer Services work through K8s Service machinery, which
+#   targets pod IPs. A secondary-only VM with no pod network NIC cannot be
+#   targeted by a K8s Service. This is a fundamental difference from VPC LBs
+#   (examples 26/27) which target routable IPs directly without K8s Services.
+#
+# L2 vs BGP MODE:
+#   - L2 mode: A node claims the VIP via ARP/NDP. Simple, works on any
+#     L2-adjacent network. Limited to clients on the same subnet.
+#     On VPC bare metal: may not work — VPC fabric controls ARP responses.
+#   - BGP mode: FRR advertises VIP via BGP to external routers. Works
+#     across subnets. Requires BGP-capable router or VPC custom routes.
+#
+# PREREQUISITES:
+#
+# 1. MetalLB operator installed:
+#    oc get csv -n metallb-system | grep metallb
+#
+# 2. For L2 mode: VIP range must be on the same subnet as the nodes
+#    For BGP mode: BGP peering configured or VPC custom routes
+#
+# VALIDATION STATUS: Requires testing on VPC bare metal.
+#   L2 mode may not work due to VPC ARP restrictions.
+#   BGP mode should work with VPC custom routes (similar to example 14).
+#
+# Status:       Advanced — requires MetalLB operator; may need validation on VPC bare metal
+# Prerequisites: MetalLB operator installed; IPAddressPool configured
+# Apply:        oc apply -f 28-metallb-loadbalancer.yaml
+# Verify:       oc get svc vm-28-http -n example-28 (check EXTERNAL-IP)
+#                curl http://<external-ip>:80
+# Cleanup:      oc delete -f 28-metallb-loadbalancer.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Exposing VMs Externally"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-28
+---
+# L2 secondary for VM-to-VM traffic (standard recommended pattern)
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-28-l2
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-28
+  network:
+    topology: Layer2
+    layer2:
+      role: Secondary
+      subnets:
+        - 10.30.28.0/24
+---
+# MetalLB IPAddressPool — defines the VIP range
+# These IPs must be routable to the cluster nodes.
+# For L2 mode: must be on the same subnet as the nodes.
+# For BGP mode: can be any routable range.
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: example-28-pool
+  namespace: metallb-system
+spec:
+  addresses:
+  - 10.68.101.200-10.68.101.210      # <-- Adjust to your node subnet
+---
+# L2 mode — node claims VIP via ARP
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: example-28-l2advert
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+  - example-28-pool
+---
+# Uncomment below for BGP mode instead of L2 mode.
+# Delete the L2Advertisement above if using BGP.
+#
+# apiVersion: metallb.io/v1beta1
+# kind: BGPAdvertisement
+# metadata:
+#   name: example-28-bgp
+#   namespace: metallb-system
+# spec:
+#   ipAddressPools:
+#   - example-28-pool
+---
+# VM with pod network (for Service targeting) + L2 secondary (for VM-to-VM)
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-28
+  namespace: example-28
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-28-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: example-28/example-28-l2
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2-net
+        multus:
+          networkName: example-28/example-28-l2
+      volumes:
+      - dataVolume:
+          name: vm-28-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            - ['bash', '-c', 'cd /tmp && echo "Hello from vm-28 via MetalLB" > index.html && python3 -m http.server 8080 &']
+        name: cloudinitdisk
+---
+# LoadBalancer Service — MetalLB assigns a VIP from the pool
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm-28-http
+  namespace: example-28
+spec:
+  type: LoadBalancer
+  selector:
+    kubevirt.io/domain: vm-28
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP

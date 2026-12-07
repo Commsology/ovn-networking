@@ -1,0 +1,51 @@
+combination,dimension,expected_per_doc,actual_result,verdict,notes
+combo1,east-west-cross-node,success,PASS,CONFIRMED,pod IP ping works cross-node via OVN overlay
+combo1,egress-internet,SNAT via node,PASS,CONFIRMED,HTTP 200 to httpbin.org via masquerade SNAT
+combo1,egress-cluster-pods,success,PASS,CONFIRMED,HTTP 200 to test-web-svc.test-svc.svc.cluster.local
+combo1,egress-physical,via node SNAT,PARTIAL,NEEDS_UPDATE,8.8.8.8 works; 161.26.0.7 (IBM private DNS) fails — private DNS not reachable via masquerade SNAT
+combo1,k8s-service,full,NOT_TESTED,SKIPPED,nodeSelector prevented live migration / service test
+combo1,live-migration,supported,BLOCKED,SKIPPED,nodeSelector prevents scheduling to other nodes
+combo1,dns-cluster,CoreDNS,PASS,CONFIRMED,nslookup kubernetes.default.svc.cluster.local resolves
+combo1,dns-external,CoreDNS,PASS,CONFIRMED,nslookup google.com resolves
+combo2,east-west-cross-node,success,PASS,CONFIRMED,UDN L2 VMs ping each other cross-node via OVN overlay
+combo2,egress-internet,blocked,PASS (HTTP 200),CONTRADICTS_DOC,internet egress WORKS from UDN L2 primary in OCP 4.20
+combo2,egress-cluster-pods,blocked,blocked,CONFIRMED,curl to default network service times out (correctly isolated)
+combo2,egress-physical,blocked,PASS (8.8.8.8),CONTRADICTS_DOC,physical egress WORKS from UDN L2 primary
+combo2,k8s-service,partial,NOT_TESTED,SKIPPED,virtctl ssh broken for UDN primary VMs with bridge binding
+combo2,live-migration,supported,NOT_TESTED,SKIPPED,nodeSelector prevents migration
+combo2,dns,CoreDNS via infra,PARTIAL,NEEDS_UPDATE,CoreDNS responds but with 'recursion not available'
+combo3,east-west-cross-node,success,PASS,CONFIRMED,UDN L3 VMs ping each other cross-node via OVN logical router
+combo3,egress-internet,blocked,PASS (HTTP 200),CONTRADICTS_DOC,internet egress WORKS from UDN L3 primary in OCP 4.20
+combo3,egress-cluster-pods,blocked,blocked,CONFIRMED,curl to default network service times out (correctly isolated)
+combo3,egress-physical,blocked,PASS (8.8.8.8),CONTRADICTS_DOC,physical egress WORKS from UDN L3 primary
+combo3,live-migration,supported,NOT_TESTED,SKIPPED,nodeSelector prevents migration
+combo3,dns,CoreDNS via infra,PARTIAL,NEEDS_UPDATE,CoreDNS responds but 'recursion not available'
+combo4,east-west-cross-node,success,INFERRED_PASS,PROXY_CONFIRMED,combo6 L2 secondary east-west confirmed PASS as equivalent test
+combo4,egress-internet,blocked,EXPECTED_BLOCKED,CONFIRMED,L2 overlay — no gateway and VM has no pod network NIC
+combo4,egress-cluster-pods,blocked,EXPECTED_BLOCKED,CONFIRMED,VM on different network plane to pod network
+combo4,egress-physical,blocked,EXPECTED_BLOCKED,CONFIRMED,L2 overlay not connected to physical underlay
+combo4,k8s-service,broken,EXPECTED_BROKEN,CONFIRMED,Pod IP / L2 secondary IP mismatch
+combo4,dns,guest-configured,EXPECTED,CONFIRMED,VM uses guest DNS not CoreDNS
+combo5,east-west-same-node,success,PASS,CONFIRMED,combo7-vm-a -> e2e-test-vm-b works on same node via localnet
+combo5,east-west-cross-node,success,PASS,CONFIRMED,Cross-node localnet works with VPC VNI + VLAN 101 BM attachments per VM
+combo5,egress-internet,via physical GW,PASS,CONFIRMED,VPC gateway 10.68.101.1 reachable via localnet with VNI + VLAN attachment
+combo5,egress-physical,native VLAN,PASS,CONFIRMED,Physical hosts reachable via localnet with VNI + VLAN attachment
+combo5,egress-cluster-pods,blocked,EXPECTED_BLOCKED,CONFIRMED,No path to pod network
+combo5,k8s-service,broken,EXPECTED_BROKEN,CONFIRMED,Pod IP / localnet IP mismatch
+combo6,east-west-pod-network,success,PASS,CONFIRMED,Pod IP ping works cross-node
+combo6,east-west-l2-secondary,success,PASS,CONFIRMED,L2 secondary IP (192.168.60.x) ping works cross-node
+combo6,egress-internet,SNAT via eth0,PASS,CONFIRMED,HTTP 200 via masquerade
+combo6,egress-cluster-pods,via pod network,PASS,CONFIRMED,HTTP 200 to test-web-svc
+combo6,egress-physical,via node SNAT,PASS,CONFIRMED,8.8.8.8 ping works
+combo6,dns-cluster,CoreDNS,PASS,CONFIRMED,kubernetes.default resolves
+combo6,dns-external,CoreDNS,PASS,CONFIRMED,google.com resolves
+combo6,live-migration,supported,NOT_TESTED,SKIPPED,nodeSelector prevents migration
+combo7,east-west-pod-network,success,PASS,CONFIRMED,Pod IP ping works cross-node
+combo7,east-west-localnet-cross-node,success,PASS,CONFIRMED,Cross-node localnet works with VPC VNI + VLAN attachment
+combo7,east-west-localnet-same-node,success,PASS,CONFIRMED,Same-node localnet ping works
+combo7,egress-internet,SNAT via eth0,PASS,CONFIRMED,HTTP 200 via masquerade
+combo7,egress-cluster-pods,via pod network,PASS,CONFIRMED,HTTP 200 to test-web-svc
+combo7,egress-physical-masquerade,via node SNAT,PASS,CONFIRMED,8.8.8.8 ping via eth0 works
+combo7,egress-physical-localnet,native VLAN,PASS,CONFIRMED,Gateway reachable via eth1 localnet with VNI + VLAN attachment
+combo7,dns-cluster,CoreDNS,PASS,CONFIRMED,kubernetes.default resolves
+combo7,live-migration,requires bridge mapping,NOT_TESTED,SKIPPED,nodeSelector prevents migration

@@ -1,0 +1,201 @@
+# Example 24 — Guest Firewall via Cloud-init (nftables)
+#
+# Demonstrates deploying nftables rules via cloud-init to isolate a VM's
+# secondary NIC. This is the only reliable isolation mechanism when IPAM
+# is disabled — K8s NetworkPolicy and AdminNetworkPolicy have no effect
+# on secondary network interfaces (verified in example 18).
+#
+# Two VMs on an IPAM-disabled L2 overlay:
+#   vm-24a: nftables firewall on secondary NIC (enp2s0)
+#           - Allows ICMP, SSH (22), HTTP (8080)
+#           - Drops all other inbound on enp2s0
+#           - Pod network (enp1s0) unrestricted
+#   vm-24b: no firewall (control VM)
+#
+# TEST:
+#   1. oc apply -f 24-guest-firewall-cloud-init.yaml
+#   2. Wait ~90s for VMs to boot and cloud-init to run
+#   3. From vm-24b (virtctl ssh fedora@vm/vm-24b -n example-24):
+#        ping -c3 10.1.2.60           → works (ICMP allowed)
+#        curl -s 10.1.2.60:8080       → works (TCP 8080 allowed)
+#        curl -s --max-time 3 10.1.2.60:9999  → timeout (port not allowed)
+#        ping -c3 8.8.8.8             → works (pod network unaffected)
+#   4. From vm-24a (virtctl ssh fedora@vm/vm-24a -n example-24):
+#        nft list ruleset              → shows the firewall rules
+#
+# Status:       Advanced
+# Prerequisites: None (cluster-default OVN-K is sufficient)
+# Apply:        oc apply -f 24-guest-firewall-cloud-init.yaml
+# Verify:       virtctl ssh fedora@vm/vm-24b -n example-24 -- ping -c3 10.1.2.60
+# Cleanup:      oc delete -f 24-guest-firewall-cloud-init.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Network Policy on Secondary Networks"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-24
+---
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-24-l2
+  namespace: example-24
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    ipam:
+      mode: Disabled
+---
+# VM-A — nftables firewall on secondary NIC
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-24a
+  namespace: example-24
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-24a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: example-24-l2
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2-net
+        multus:
+          networkName: example-24-l2
+      volumes:
+      - dataVolume:
+          name: vm-24a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            runcmd:
+            # Configure nftables firewall on secondary NIC (enp2s0)
+            - ['nft', 'add', 'table', 'inet', 'filter']
+            - ['nft', 'add', 'chain', 'inet', 'filter', 'input', '{ type filter hook input priority 0; policy accept; }']
+            - ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'iifname', 'enp2s0', 'ct', 'state', 'established,related', 'accept']
+            - ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'iifname', 'enp2s0', 'icmp', 'type', 'echo-request', 'accept']
+            - ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'iifname', 'enp2s0', 'tcp', 'dport', '22', 'accept']
+            - ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'iifname', 'enp2s0', 'tcp', 'dport', '8080', 'accept']
+            - ['nft', 'add', 'rule', 'inet', 'filter', 'input', 'iifname', 'enp2s0', 'drop']
+            # Start HTTP server for testing
+            - ['bash', '-c', 'cd /tmp && python3 -m http.server 8080 &']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  addresses:
+                    - 10.1.2.60/24
+        name: cloudinitdisk
+---
+# VM-B — no firewall (control VM for testing)
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-24b
+  namespace: example-24
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-24b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    metadata:
+      annotations:
+        k8s.v1.cni.cncf.io/networks: example-24-l2
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2-net
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2-net
+        multus:
+          networkName: example-24-l2
+      volumes:
+      - dataVolume:
+          name: vm-24b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  dhcp4: true
+                enp2s0:
+                  addresses:
+                    - 10.1.2.61/24
+        name: cloudinitdisk

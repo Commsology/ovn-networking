@@ -1,0 +1,418 @@
+# Example 20 — PAR + L2 Router + Localnet (Public Access to Isolated Overlay)
+#
+# VMs on an isolated L2 overlay receive inbound public traffic via a VPC
+# Public Address Range (PAR). A router pod bridges the L2 overlay to a
+# localnet interface on VLAN 101. The PAR ingress route delivers public
+# traffic to the router's localnet VNI, and the router DNATs PAR IPs to
+# individual VMs on the overlay.
+#
+# This builds on example 16 (L2 + router + localnet) by adding PAR for
+# inbound public access. VMs remain on a fully isolated overlay with no
+# direct VPC connectivity — the router is their only path in and out.
+#
+# Topology:
+#
+#   Internet
+#      |
+#   PAR block 203.0.113.24/29
+#      |
+#   VPC ingress route --> next-hop: router VNI (10.68.101.60)
+#      |
+#   Router Pod
+#     net2: 10.68.101.60 -- Localnet (VLAN 101, br-vm-1) -- VPC subnet
+#     net1: 10.40.1.1   -- L2 overlay (10.40.1.0/24, IPAM disabled)
+#      |
+#      +-- DNAT PAR-IP-1 --> VM-A (10.40.1.10)
+#      +-- DNAT PAR-IP-2 --> VM-B (10.40.1.11)
+#
+#
+# PREREQUISITES:
+#
+# 1. VPC: Reserve a Public Address Range (or reuse from example 19)
+#
+#    Reusing PAR "par-examples" (203.0.113.24/29) from example 19.
+#    PAR_IP_1 (VM-A): 203.0.113.27
+#    PAR_IP_2 (VM-B): 203.0.113.28
+#
+# 2. VPC: Create or update the ingress routing table
+#
+#    Reusing routing table "par-ingress-rt" from example 19:
+#       ibmcloud is vpc-routing-table-route-create example-vpc par-ingress-rt \
+#         --name par-to-ex20-router --action deliver \
+#         --destination 203.0.113.27/32 --next-hop 10.68.101.60 --zone eu-gb-1
+#       ibmcloud is vpc-routing-table-route-create example-vpc par-ingress-rt \
+#         --name par-to-ex20-router-2 --action deliver \
+#         --destination 203.0.113.28/32 --next-hop 10.68.101.60 --zone eu-gb-1
+#
+# 3. VPC: Create a VNI for the router pod
+#
+#    ibmcloud is virtual-network-interface-create --name example-20-router-vni \
+#      --subnet example-vm-subnet --rip-address 10.68.101.60 \
+#      --allow-ip-spoofing true --enable-infrastructure-nat true \
+#      --sgs example-sg --vpc example-vpc
+#
+#    VNI MAC: 02:00:0C:CB:7E:F9
+#
+# 4. VPC: Create a VLAN attachment on the node where the router pod runs
+#
+#    ibmcloud is bm-nacc <BMS_NAME> --interface-type vlan \
+#      --vlan 101 --vni example-20-router-vni --name example-20-router-vlan101
+#
+# 5. VPC: Ensure the security group (example-sg) allows inbound traffic
+#    on the ports you want to expose (e.g. TCP 8080, ICMP).
+#
+# 6. OCP: The OVS bridge br-vm-1 must already exist on all nodes.
+#
+# DEPLOYMENT ORDER:
+#
+# 1. Complete all VPC prerequisites above.
+# 2. Apply namespace, NNCP, CUDNs, and router pod.
+# 3. Verify the router pod is running and has both interfaces:
+#    oc exec router -n example-20 -- ip -4 addr
+# 4. Apply the VM manifests.
+# 5. Verify inbound: from an external host, curl http://203.0.113.27:8080
+# 6. Verify outbound: from VM-A, curl http://httpbin.org/ip
+#
+# Status:       Advanced
+# Prerequisites: NNCP OVS bridge + bridge-mapping; VPC VNI + VLAN attachment for router; VPC PAR block + ingress route
+# Apply:        oc apply -f 20-par-l2-router-localnet.yaml
+# Cleanup:      oc delete -f 20-par-l2-router-localnet.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Advanced Routing and External Connectivity"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-20
+---
+# Bridge mapping — links the logical physnet name to the OVS bridge
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+metadata:
+  name: example-20-mapping
+spec:
+  desiredState:
+    ovn:
+      bridge-mappings:
+      - localnet: example-20-physnet
+        bridge: br-vm-1
+        state: present
+---
+# L2 overlay network for VMs and router pod (10.40.1.0/24)
+# IPAM disabled — all IPs configured statically.
+# With IPAM disabled, OVN port security only checks MAC, not IP.
+# This allows the router to forward packets with arbitrary destination IPs.
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-20-l2
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-20
+  network:
+    topology: Layer2
+    layer2:
+      role: Secondary
+      ipam:
+        mode: Disabled
+---
+# Localnet network — connects router pod to VPC subnet via VLAN 101
+# IPAM disabled — router configures its IP statically to match the VNI.
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-20-localnet
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-20
+  network:
+    topology: Localnet
+    localnet:
+      role: Secondary
+      physicalNetworkName: example-20-physnet
+      vlanID: 101
+      ipam:
+        mode: Disabled
+---
+# Router pod — bridges L2 overlay to localnet/VPC and handles PAR DNAT
+#
+# Three interfaces:
+#   eth0: default pod network (fallback egress path)
+#   net1: L2 overlay gateway (10.40.1.1) — VMs use this as default GW
+#   net2: localnet to VPC (10.68.101.60) — PAR traffic arrives here
+#
+# Traffic flows:
+#   Inbound:  Internet -> PAR -> VPC ingress route -> net2 -> DNAT -> net1 -> VM
+#   Outbound: VM -> net1 -> MASQUERADE -> net2 -> VPC -> Internet
+#
+# IMPORTANT: Replace 203.0.113.27 and 203.0.113.28 with actual IPs from
+# your PAR block before applying.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: router
+  namespace: example-20
+  annotations:
+    k8s.v1.cni.cncf.io/networks: '[
+      { "name": "example-20-l2", "namespace": "example-20", "interface": "net1" },
+      { "name": "example-20-localnet", "namespace": "example-20", "interface": "net2", "mac": "02:00:0C:CB:7E:F9" }
+    ]'
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: example-node-0.example.internal
+  containers:
+  - name: router
+    image: nicolaka/netshoot
+    command:
+    - /bin/bash
+    - -c
+    - |
+      set -ex
+
+      # Wait for secondary interfaces to appear
+      for i in $(seq 1 30); do
+        ip link show net1 >/dev/null 2>&1 && ip link show net2 >/dev/null 2>&1 && break
+        sleep 1
+      done
+
+      # net1 — L2 overlay gateway (10.40.1.1/24, static)
+      # IPAM is disabled, so OVN assigns no IP.
+      # Port security only checks MAC — not IP — allowing packet forwarding.
+      ip addr add 10.40.1.1/24 dev net1
+      ip link set net1 up
+
+      # net2 — localnet to VPC (10.68.101.60/24, static)
+      # This is the PAR next-hop: VPC ingress routes deliver PAR-destined
+      # traffic to this interface via the VNI.
+      ip addr add 10.68.101.60/24 dev net2
+      ip link set net2 up
+      ip route add default via 10.68.101.1 dev net2 metric 100
+
+      # Enable IP forwarding and disable reverse path filtering
+      sysctl -w net.ipv4.ip_forward=1
+      sysctl -w net.ipv4.conf.all.rp_filter=0
+      sysctl -w net.ipv4.conf.net1.rp_filter=0
+      sysctl -w net.ipv4.conf.net2.rp_filter=0
+      sysctl -w net.ipv4.conf.eth0.rp_filter=0
+
+      # --- POLICY ROUTING ---
+      # The pod has two default routes: eth0 (pod network, metric 0) and
+      # net2 (localnet/VPC, metric 100). Without policy routing, reply
+      # traffic for PAR connections exits via eth0 instead of net2.
+      #
+      # Fix: use connmark to tag PAR connections arriving on net2, then
+      # route replies with that mark via a separate routing table.
+      ip route add default via 10.68.101.1 dev net2 table 100
+      ip route add 10.40.1.0/24 dev net1 table 100
+      ip route add 10.68.101.0/24 dev net2 table 100
+      ip rule add fwmark 1 lookup 100 priority 90
+
+      # Mark incoming PAR traffic on net2 and save to conntrack
+      iptables -t mangle -A PREROUTING -j CONNMARK --restore-mark
+      iptables -t mangle -A PREROUTING -i net2 -j MARK --set-mark 1
+      iptables -t mangle -A PREROUTING -i net2 -j CONNMARK --save-mark
+
+      # --- INBOUND: PAR DNAT ---
+      # Traffic arriving on net2 destined for PAR IPs gets DNATed to
+      # backend VMs on the L2 overlay.
+      iptables -t nat -A PREROUTING -i net2 -d 203.0.113.27 -j DNAT --to-destination 10.40.1.10
+      iptables -t nat -A PREROUTING -i net2 -d 203.0.113.28 -j DNAT --to-destination 10.40.1.11
+
+      # SNAT return traffic so backend VMs reply through this router.
+      # Without this, VMs would try to reply directly to the source IP
+      # but have no route — their only gateway is this router.
+      iptables -t nat -A POSTROUTING -o net1 -d 10.40.1.10 -j SNAT --to-source 10.40.1.1
+      iptables -t nat -A POSTROUTING -o net1 -d 10.40.1.11 -j SNAT --to-source 10.40.1.1
+
+      # --- OUTBOUND: VM egress to internet ---
+      # VMs on the L2 overlay (10.40.1.0/24) have no direct VPC path.
+      # MASQUERADE their traffic out via net2 (localnet/VPC).
+      iptables -t nat -A POSTROUTING -s 10.40.1.0/24 -o net2 -j MASQUERADE
+
+      # Allow forwarding in both directions
+      iptables -A FORWARD -i net1 -o net2 -j ACCEPT
+      iptables -A FORWARD -i net2 -o net1 -j ACCEPT
+
+      # Fallback: egress via pod network if localnet VNI is not configured
+      iptables -t nat -A POSTROUTING -s 10.40.1.0/24 -o eth0 -j MASQUERADE
+      iptables -A FORWARD -i net1 -o eth0 -j ACCEPT
+      iptables -A FORWARD -i eth0 -o net1 -m state --state RELATED,ESTABLISHED -j ACCEPT
+
+      echo "Router is up"
+      echo "  L2 overlay: 10.40.1.1/24 (net1)"
+      echo "  Localnet/VPC: 10.68.101.60/24 (net2)"
+      echo "  PAR DNAT: 203.0.113.27 -> 10.40.1.10, 203.0.113.28 -> 10.40.1.11"
+      echo "  Outbound MASQUERADE: 10.40.1.0/24 -> net2"
+
+      # Keep running
+      exec sleep infinity
+    securityContext:
+      privileged: true
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "250m"
+      limits:
+        memory: "512Mi"
+        cpu: "500m"
+---
+# VM-A — on L2 overlay, reachable from internet via PAR_IP_1
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-20a
+  namespace: example-20
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-20a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: example-node-0.example.internal
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: l2net
+            bridge: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: l2net
+        multus:
+          networkName: example-20/example-20-l2
+      volumes:
+      - dataVolume:
+          name: vm-20a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            - python3
+            - bind-utils
+            - tcpdump
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            # Start a simple HTTP server for testing inbound PAR connectivity
+            - ['bash', '-c', 'echo "VM-A (10.40.1.10) via PAR -> L2 overlay" > /tmp/index.html && cd /tmp && python3 -m http.server 8080 &']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.40.1.10/24
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 10.40.1.1
+        name: cloudinitdisk
+---
+# VM-B — on L2 overlay, reachable from internet via PAR_IP_2
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-20b
+  namespace: example-20
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-20b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: example-node-1.example.internal
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: l2net
+            bridge: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: l2net
+        multus:
+          networkName: example-20/example-20-l2
+      volumes:
+      - dataVolume:
+          name: vm-20b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            - python3
+            - bind-utils
+            - tcpdump
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            # Start a simple HTTP server for testing inbound PAR connectivity
+            - ['bash', '-c', 'echo "VM-B (10.40.1.11) via PAR -> L2 overlay" > /tmp/index.html && cd /tmp && python3 -m http.server 8080 &']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.40.1.11/24
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 10.40.1.1
+        name: cloudinitdisk

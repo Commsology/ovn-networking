@@ -1,0 +1,247 @@
+# Primary UDN Layer2 — DHCP vs static IP addressing
+#
+# Demonstrates what happens when a VM on a primary UDN L2 segment uses
+# DHCP (letting OVN assign the IP) vs static IP via cloud-init networkData.
+#
+# Three VMs on the same primary UDN L2 segment (10.33.15.0/24):
+#
+#   vm-15a: DHCP — no networkData in cloud-init. OVN's built-in DHCP
+#           responder assigns the IP. Guest IP matches port security. Works.
+#
+#   vm-15b: Static IP 10.33.15.100/24 via cloud-init networkData.
+#           IP is within the UDN subnet but does NOT match what OVN
+#           allocated to the logical switch port (10.33.15.4).
+#           OVN port security drops all traffic. Silently broken.
+#
+#   vm-15c: Static IP 192.168.99.10/24 via cloud-init networkData.
+#           IP is on a completely different subnet. OVN port security
+#           drops all traffic AND the guest has no valid gateway.
+#           Silently broken.
+#
+# All use bridge binding so the VM participates directly on the UDN L2
+# segment with real DHCP. Masquerade binding would hide this behaviour
+# because the guest always sees 10.0.2.2 regardless of the UDN IP.
+#
+# Key finding: OVN port security enforces the IP it allocated to the
+# logical switch port. If the guest OS configures a different IP via
+# cloud-init, traffic is silently dropped in both directions. There are
+# no errors in the guest — it simply has no connectivity.
+#
+# Tested: OCP 4.20 / OVN-Kubernetes / lab cluster — 2026-04-10
+#
+# Status:       Advanced
+# Prerequisites: None (demonstrates DHCP vs static IP behaviour)
+# Apply:        oc apply -f 15-primary-l2-ip-addressing.yaml
+# Cleanup:      oc delete -f 15-primary-l2-ip-addressing.yaml
+# Guide:        vm_test.md — "Verified: DHCP vs static IP on primary UDN L2"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-15
+  labels:
+    k8s.ovn.org/primary-user-defined-network: ""
+---
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-15-primary
+  namespace: example-15
+spec:
+  topology: Layer2
+  layer2:
+    role: Primary
+    subnets:
+      - 10.33.15.0/24
+    ipam:
+      lifecycle: Persistent
+---
+# VM A — DHCP (default, no network config in cloud-init)
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-15a
+  namespace: example-15
+  labels:
+    test: dhcp
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-15a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: primary-udn
+            bridge: {}
+          autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: primary-udn
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-15a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+        name: cloudinitdisk
+---
+# VM B — Static IP within UDN subnet via cloud-init
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-15b
+  namespace: example-15
+  labels:
+    test: static-match
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-15b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: primary-udn
+            bridge: {}
+          autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: primary-udn
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-15b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.33.15.100/24
+                  gateway4: 10.33.15.1
+                  nameservers:
+                    addresses:
+                      - 172.30.0.10
+        name: cloudinitdisk
+---
+# VM C — Static IP OUTSIDE UDN subnet (expect broken connectivity)
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-15c
+  namespace: example-15
+  labels:
+    test: static-mismatch
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-15c-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: primary-udn
+            bridge: {}
+          autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: primary-udn
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-15c-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 192.168.99.10/24
+                  gateway4: 192.168.99.1
+                  nameservers:
+                    addresses:
+                      - 8.8.8.8
+        name: cloudinitdisk

@@ -1,0 +1,79 @@
+# Secondary Layer3 network via UserDefinedNetwork (namespace-scoped)
+# Same as 03 but uses UDN instead of CUDN.
+#
+# Status:       Not recommended for VMs — L3 gives per-node subnets, no ARP between nodes, unpredictable VM IPs
+# Apply:        oc apply -f 04-secondary-l3-udn.yaml
+# Cleanup:      oc delete -f 04-secondary-l3-udn.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Not Recommended for VMs"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-04
+---
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: example-04-l3
+  namespace: example-04
+spec:
+  topology: Layer3
+  layer3:
+    role: Secondary
+    subnets:
+      - cidr: 10.32.0.0/16
+        hostSubnet: 24
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-04
+  namespace: example-04
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-04-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: secondary
+            bridge: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: secondary
+        multus:
+          networkName: example-04/example-04-l3
+      volumes:
+      - dataVolume:
+          name: vm-04-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+        name: cloudinitdisk

@@ -1,0 +1,421 @@
+# Example 19 — PAR + Localnet (Public Inbound Access via Public Address Range)
+#
+# VMs on a localnet secondary network receive inbound public traffic via
+# a VPC Public Address Range (PAR). A dedicated router VM on the same
+# localnet acts as the PAR next-hop and DNATs public IPs to individual
+# backend VMs.
+#
+# PAR IPs are NOT assigned directly to resources. Instead, a PAR block
+# is reserved and VPC ingress custom routing table entries route traffic
+# destined for PAR IPs to a next-hop VNI inside the VPC. The router VM
+# at that VNI then forwards/DNATs traffic to backend VMs.
+#
+# Topology:
+#
+#   Internet
+#      |
+#   PAR block 203.0.113.24/29
+#      |
+#   VPC ingress route --> next-hop: router VNI (10.68.101.50)
+#      |
+#   Router VM (10.68.101.50) -- Localnet (VLAN 101, br-vm-1)
+#      |                              |
+#      +-- DNAT PAR-IP-1 --> VM-A (10.68.101.51)
+#      +-- DNAT PAR-IP-2 --> VM-B (10.68.101.52)
+#
+#
+# PREREQUISITES:
+#
+# 1. VPC: Reserve a Public Address Range
+#
+#    ibmcloud is public-address-range-create --ipv4-address-count 8 \
+#      --name par-examples --vpc example-vpc --zone eu-gb-1
+#
+#    Assigned CIDR: 203.0.113.24/29
+#    PAR_IP_1 (VM-A): 203.0.113.25
+#    PAR_IP_2 (VM-B): 203.0.113.26
+#
+# 2. VPC: Create an ingress routing table with a route to the router
+#
+#    a) Create the routing table:
+#       ibmcloud is vpc-routing-table-create example-vpc \
+#         --name example-19-par-rt \
+#         --accept-routes-from-resource-type-filters vpn_gateway \
+#         --route-internet-ingress true
+#
+#    b) Add routes for each PAR IP:
+#       ibmcloud is vpc-routing-table-route-create example-vpc par-ingress-rt \
+#         --name par-to-ex19-router --action deliver \
+#         --destination 203.0.113.25/32 --next-hop 10.68.101.50 --zone eu-gb-1
+#       ibmcloud is vpc-routing-table-route-create example-vpc par-ingress-rt \
+#         --name par-to-ex19-router-2 --action deliver \
+#         --destination 203.0.113.26/32 --next-hop 10.68.101.50 --zone eu-gb-1
+#
+# 3. VPC: Create VNIs for the router and backend VMs
+#
+#    a) Router VNI (IP spoofing enabled to handle PAR-destined traffic):
+#       ibmcloud is virtual-network-interface-create --name example-19-router-vni \
+#         --subnet example-vm-subnet --rip-address 10.68.101.50 \
+#         --allow-ip-spoofing true --enable-infrastructure-nat true \
+#         --sgs example-sg --vpc example-vpc
+#
+#    b) VM-A VNI:
+#       ibmcloud is virtual-network-interface-create --name example-19-vma-vni \
+#         --subnet example-vm-subnet --rip-address 10.68.101.51 \
+#         --allow-ip-spoofing false --enable-infrastructure-nat true \
+#         --sgs example-sg --vpc example-vpc
+#
+#    c) VM-B VNI:
+#       ibmcloud is virtual-network-interface-create --name example-19-vmb-vni \
+#         --subnet example-vm-subnet --rip-address 10.68.101.52 \
+#         --allow-ip-spoofing false --enable-infrastructure-nat true \
+#         --sgs example-sg --vpc example-vpc
+#
+#    Note the MAC address from each VNI output. Update the macAddress
+#    fields in the VM specs below.
+#
+# 4. VPC: Create VLAN attachments on bare metal servers
+#
+#    For each VNI, create a VLAN attachment on the BMS where the VM runs:
+#
+#    ibmcloud is bm-nacc <BMS_NAME> --interface-type vlan \
+#      --vlan 101 --vni example-19-router-vni --name example-19-router-vlan101
+#    ibmcloud is bm-nacc <BMS_NAME> --interface-type vlan \
+#      --vlan 101 --vni example-19-vma-vni --name example-19-vma-vlan101
+#    ibmcloud is bm-nacc <BMS_NAME> --interface-type vlan \
+#      --vlan 101 --vni example-19-vmb-vni --name example-19-vmb-vlan101
+#
+# 5. VPC: Ensure the security group (example-sg) allows inbound traffic
+#    on the ports you want to expose (e.g. TCP 8080, ICMP).
+#
+# 6. OCP: The OVS bridge br-vm-1 must already exist on all nodes
+#    (created by the cluster-level NNCP for enp178s0np0).
+#
+# DEPLOYMENT ORDER:
+#
+# 1. Complete all VPC prerequisites above.
+# 2. Apply namespace, NNCP, CUDN.
+# 3. Update the router VM cloud-init with actual PAR IPs and MAC addresses.
+# 4. Apply all three VMs.
+# 5. Verify: from an external host, curl http://203.0.113.25:8080
+#
+# Status:       Advanced
+# Prerequisites: NNCP OVS bridge + bridge-mapping; VPC VNI + VLAN attachments; VPC PAR block + ingress route
+# Apply:        oc apply -f 19-par-localnet.yaml
+# Cleanup:      oc delete -f 19-par-localnet.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Advanced Routing and External Connectivity"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-19
+---
+# Bridge mapping — links the logical physnet name to the OVS bridge
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+metadata:
+  name: example-19-mapping
+spec:
+  desiredState:
+    ovn:
+      bridge-mappings:
+      - localnet: example-19-physnet
+        bridge: br-vm-1
+        state: present
+---
+# Localnet CUDN — connects VMs to VPC subnet via VLAN 101.
+# IPAM disabled because IPs are assigned statically to match VPC VNIs.
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-19-localnet
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-19
+  network:
+    topology: Localnet
+    localnet:
+      role: Secondary
+      physicalNetworkName: example-19-physnet
+      vlanID: 101
+      ipam:
+        mode: Disabled
+---
+# Router VM — receives PAR-destined traffic and DNATs to backend VMs.
+# This VM has IP spoofing enabled on its VNI so the VPC fabric delivers
+# packets destined for PAR IPs (which are not the VNI's own IP).
+#
+# The cloud-init script:
+# - Assigns a static IP matching the router VNI
+# - Enables IP forwarding
+# - Adds DNAT rules mapping PAR IPs to backend VM localnet IPs
+# - Adds SNAT so return traffic uses the router's IP as source
+#
+# PAR IPs: 203.0.113.25 -> VM-A (10.68.101.51), 203.0.113.26 -> VM-B (10.68.101.52)
+# Router VNI MAC: 02:00:04:CB:7E:F9
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-19-router
+  namespace: example-19
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-19-router-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: example-node-0.example.internal
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: localnet
+            bridge: {}
+            macAddress: "02:00:04:CB:7E:F9"
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: localnet
+        multus:
+          networkName: example-19/example-19-localnet
+      volumes:
+      - dataVolume:
+          name: vm-19-router-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            - bind-utils
+            - tcpdump
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            # nft is built into Fedora (no extra packages needed).
+            # Using nft directly avoids the dnf install step for iptables-nft.
+            - - bash
+              - -c
+              - |
+                # Enable IP forwarding
+                sysctl -w net.ipv4.ip_forward=1
+                sysctl -w net.ipv4.conf.all.rp_filter=0
+                sysctl -w net.ipv4.conf.enp1s0.rp_filter=0
+                # DNAT: PAR IPs to backend VMs
+                nft add table ip nat
+                nft add chain ip nat prerouting '{ type nat hook prerouting priority -100 ; }'
+                nft add chain ip nat postrouting '{ type nat hook postrouting priority 100 ; }'
+                nft add rule ip nat prerouting ip daddr 203.0.113.25 dnat to 10.68.101.51
+                nft add rule ip nat prerouting ip daddr 203.0.113.26 dnat to 10.68.101.52
+                # SNAT return traffic so backend VMs send replies back through router
+                nft add rule ip nat postrouting ip daddr 10.68.101.51 snat to 10.68.101.50
+                nft add rule ip nat postrouting ip daddr 10.68.101.52 snat to 10.68.101.50
+                # Allow forwarding (Fedora default policy is accept)
+                nft add table ip filter
+                nft 'add chain ip filter forward { type filter hook forward priority 0 ; policy accept ; }'
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.68.101.50/24
+                  nameservers:
+                    addresses:
+                      - 161.26.0.10
+                      - 161.26.0.11
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 10.68.101.1
+        name: cloudinitdisk
+---
+# VM-A — backend VM reachable via PAR_IP_1
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-19a
+  namespace: example-19
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-19a-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: example-node-0.example.internal
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: localnet
+            bridge: {}
+            macAddress: "02:00:09:CB:7E:F9"
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: localnet
+        multus:
+          networkName: example-19/example-19-localnet
+      volumes:
+      - dataVolume:
+          name: vm-19a-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            - python3
+            - bind-utils
+            - tcpdump
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            # Start a simple HTTP server for testing inbound connectivity
+            - ['bash', '-c', 'echo "VM-A (10.68.101.51) via PAR" > /tmp/index.html && cd /tmp && python3 -m http.server 8080 &']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.68.101.51/24
+                  nameservers:
+                    addresses:
+                      - 161.26.0.10
+                      - 161.26.0.11
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 10.68.101.1
+        name: cloudinitdisk
+---
+# VM-B — backend VM reachable via PAR_IP_2
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-19b
+  namespace: example-19
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-19b-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: example-node-1.example.internal
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: localnet
+            bridge: {}
+            macAddress: "02:00:0B:CB:7E:F9"
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: localnet
+        multus:
+          networkName: example-19/example-19-localnet
+      volumes:
+      - dataVolume:
+          name: vm-19b-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+            ssh_pwauth: true
+            packages:
+            - qemu-guest-agent
+            - python3
+            - bind-utils
+            - tcpdump
+            runcmd:
+            - ['systemctl', 'enable', '--now', 'qemu-guest-agent']
+            # Start a simple HTTP server for testing inbound connectivity
+            - ['bash', '-c', 'echo "VM-B (10.68.101.52) via PAR" > /tmp/index.html && cd /tmp && python3 -m http.server 8080 &']
+          networkData: |
+            network:
+              version: 2
+              ethernets:
+                enp1s0:
+                  addresses:
+                    - 10.68.101.52/24
+                  nameservers:
+                    addresses:
+                      - 161.26.0.10
+                      - 161.26.0.11
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 10.68.101.1
+        name: cloudinitdisk

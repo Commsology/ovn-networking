@@ -1,0 +1,164 @@
+# Example 25 — MTV Migration Plan Template
+#
+# Annotated template showing the full resource set for migrating VMware VMs
+# to OpenShift Virtualization using MTV (Migration Toolkit for Virtualization)
+# with an IPAM-disabled L2 overlay for static IP preservation.
+#
+# NOT DEPLOYABLE AS-IS — replace all <PLACEHOLDER> values with your
+# environment-specific details before applying.
+#
+# Resources created (in order):
+#   1. Namespace
+#   2. Secret (vCenter credentials)
+#   3. Provider (vCenter connection)
+#   4. UserDefinedNetwork (IPAM-disabled L2 for static IPs)
+#   5. NetworkMap (VMware port group → UDN)
+#   6. StorageMap (VMware datastore → OCP StorageClass)
+#   7. Plan (references all above, lists VMs to migrate)
+#
+# After migration, VMs boot with their original disk and static IP config.
+# IPAM is disabled so OVN only enforces MAC port security — any IP is allowed.
+# See example 17 for a working demonstration of this pattern.
+#
+# Status:       Template — replace placeholder values before applying
+# Prerequisites: MTV operator installed; vCenter accessible from cluster
+# Apply:        Replace all <PLACEHOLDER> values, then: oc apply -f 25-mtv-migration-plan.yaml
+# Cleanup:      oc delete -f 25-mtv-migration-plan.yaml
+# Guide:        vm_test.md — "Verified: Secondary L2 with IPAM disabled for MTV static IPs"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-25
+---
+# vCenter credentials — replace with your vCenter admin credentials.
+# In production, create this secret via oc or a sealed-secret operator
+# rather than storing credentials in a YAML file.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vcenter-credentials
+  namespace: example-25
+type: Opaque
+stringData:
+  user: <VCENTER_USERNAME>           # <-- e.g. administrator@vsphere.local
+  password: <VCENTER_PASSWORD>       # <-- your vCenter password
+---
+# MTV Provider — connection to your vCenter instance.
+# The provider tells MTV where to find the source VMs.
+apiVersion: forklift.konveyor.io/v1beta1
+kind: Provider
+metadata:
+  name: vcenter-source
+  namespace: example-25
+spec:
+  type: vsphere
+  url: <VCENTER_URL>                 # <-- e.g. https://vcenter.example.com/sdk
+  secret:
+    name: vcenter-credentials
+    namespace: example-25
+---
+# Target network — IPAM-disabled L2 overlay.
+# Migrated VMs keep their original static IPs because OVN only enforces
+# MAC port security (no IP check). See example 17 for details.
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: mtv-overlay
+  namespace: example-25
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    ipam:
+      mode: Disabled
+---
+# NetworkMap — maps VMware port groups to OCP networks.
+# Each VMware network interface is mapped to either:
+#   - The IPAM-disabled L2 UDN (for data traffic with static IPs)
+#   - The pod network (for cluster integration — optional)
+apiVersion: forklift.konveyor.io/v1beta1
+kind: NetworkMap
+metadata:
+  name: vmware-to-ocp
+  namespace: example-25
+spec:
+  map:
+  - source:
+      type: network
+      id: <VMWARE_PORTGROUP_ID>      # <-- VMware port group managed object ID
+                                      #     Find via: govc ls -json /datacenter/network
+                                      #     e.g. dvportgroup-42
+    destination:
+      type: multus
+      name: example-25/mtv-overlay    # <-- namespace/network-name of the UDN above
+  # Uncomment to map a second VMware port group to the pod network:
+  # - source:
+  #     type: network
+  #     id: <SECOND_PORTGROUP_ID>
+  #   destination:
+  #     type: pod
+  provider:
+    source:
+      name: vcenter-source
+      namespace: example-25
+    destination:
+      name: host                      # "host" is the built-in provider for the local OCP cluster
+      namespace: openshift-mtv
+---
+# StorageMap — maps VMware datastores to OCP StorageClasses.
+apiVersion: forklift.konveyor.io/v1beta1
+kind: StorageMap
+metadata:
+  name: vmware-to-ocp
+  namespace: example-25
+spec:
+  map:
+  - source:
+      id: <VMWARE_DATASTORE_ID>      # <-- VMware datastore managed object ID
+                                      #     Find via: govc ls -json /datacenter/datastore
+                                      #     e.g. datastore-15
+    destination:
+      storageClass: <OCP_STORAGECLASS> # <-- e.g. ocs-storagecluster-ceph-rbd
+                                       #     List available: oc get sc
+  provider:
+    source:
+      name: vcenter-source
+      namespace: example-25
+    destination:
+      name: host
+      namespace: openshift-mtv
+---
+# Migration Plan — ties everything together.
+# Lists the specific VMs to migrate and references the network/storage maps.
+apiVersion: forklift.konveyor.io/v1beta1
+kind: Plan
+metadata:
+  name: migrate-vms
+  namespace: example-25
+spec:
+  provider:
+    source:
+      name: vcenter-source
+      namespace: example-25
+    destination:
+      name: host
+      namespace: openshift-mtv
+  map:
+    network:
+      name: vmware-to-ocp
+      namespace: example-25
+    storage:
+      name: vmware-to-ocp
+      namespace: example-25
+  targetNamespace: example-25
+  vms:
+  - id: <VM_MANAGED_OBJECT_ID_1>     # <-- VMware VM managed object ID
+                                      #     Find via: govc ls -json /datacenter/vm
+                                      #     e.g. vm-101
+    name: <VM_DISPLAY_NAME_1>         # <-- Human-readable name (used in OCP)
+  - id: <VM_MANAGED_OBJECT_ID_2>
+    name: <VM_DISPLAY_NAME_2>
+  # Add more VMs as needed.
+  # After migration, each VM boots with its original disk and network config.
+  # Static IPs work because the L2 UDN has IPAM disabled (MAC-only port security).

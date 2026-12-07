@@ -1,0 +1,89 @@
+# Primary Layer2 network via ClusterUserDefinedNetwork
+# VM gets a single masquerade interface on the primary UDN.
+# The primary UDN replaces the cluster default as the namespace's
+# default network.
+#
+# Status:       Not recommended for VMs — Primary UDN replaces default pod network, breaks virtctl, Prometheus, live migration
+# Apply:        oc apply -f 07-primary-l2-cudn.yaml
+# Cleanup:      oc delete -f 07-primary-l2-cudn.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Why Primary UDN Breaks VMs"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-07
+  labels:
+    k8s.ovn.org/primary-user-defined-network: ""
+---
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-07-primary
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-07
+  network:
+    topology: Layer2
+    layer2:
+      role: Primary
+      subnets:
+        - 10.33.1.0/24
+      ipam:
+        lifecycle: Persistent
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-07
+  namespace: example-07
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-07-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+        autoattachPodInterface: false
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      volumes:
+      - dataVolume:
+          name: vm-07-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+        name: cloudinitdisk

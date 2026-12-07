@@ -1,0 +1,91 @@
+# Combination 6 — Default Primary (Masquerade) + L2 Secondary
+# VM has two NICs:
+#   eth0: masquerade on pod network (internet, services, cluster connectivity)
+#   eth1: bridge on L2 secondary (isolated segment for VM-to-VM traffic)
+#
+# Status:       Not recommended for VMs — Dual NIC adds guest routing complexity; expose services via Route/Ingress instead
+# Apply:        oc apply -f 12-masquerade-plus-l2-secondary.yaml
+# Cleanup:      oc delete -f 12-masquerade-plus-l2-secondary.yaml
+# Guide:        the guides at https://www.commsology.com/guides/ovn-networking/ — "Not Recommended for VMs"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: example-12
+---
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: example-12-l2
+spec:
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+        - example-12
+  network:
+    topology: Layer2
+    layer2:
+      role: Secondary
+      subnets:
+        - 10.30.12.0/24
+      ipam:
+        lifecycle: Persistent
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-12
+  namespace: example-12
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: virtualmachineclusterinstancetype
+    name: u1.medium
+  preference:
+    kind: virtualmachineclusterpreference
+    name: fedora
+  dataVolumeTemplates:
+  - metadata:
+      name: vm-12-volume
+    spec:
+      sourceRef:
+        kind: DataSource
+        name: fedora
+        namespace: openshift-virtualization-os-images
+      storage:
+        resources:
+          requests:
+            storage: 30Gi
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+          - name: rootdisk
+            bootOrder: 1
+          interfaces:
+          - name: default
+            masquerade: {}
+          - name: l2sec
+            bridge: {}
+        resources: {}
+      networks:
+      - name: default
+        pod: {}
+      - name: l2sec
+        multus:
+          networkName: example-12/example-12-l2
+      volumes:
+      - dataVolume:
+          name: vm-12-volume
+        name: rootdisk
+      - cloudInitNoCloud:
+          userData: |
+            #cloud-config
+            chpasswd:
+              expire: false
+            password: testpass123
+            user: fedora
+        name: cloudinitdisk
